@@ -40,8 +40,6 @@ int config_load(const char *path, struct server_config *cfg) {
     if (config_lookup_int(&lc, "server.mount_port",   &iv)) cfg->mount_port   = iv;
     if (config_lookup_int(&lc, "server.portmap_port", &iv)) cfg->portmap_port = iv;
     if (config_lookup_int(&lc, "server.num_threads",  &iv)) cfg->num_threads  = iv;
-    if (config_lookup_int(&lc, "server.register_portmap", &iv))
-        cfg->register_portmap = iv;
 
     if (config_lookup_string(&lc, "server.io_mode", &s)) {
         if      (strcmp(s, "threadpool") == 0) cfg->io_mode = IO_MODE_THREADPOOL;

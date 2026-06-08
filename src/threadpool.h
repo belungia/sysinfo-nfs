@@ -8,9 +8,8 @@
 typedef struct {
     uint8_t  buf[65536];
     uint32_t len;
-    int      sock_fd;
-    int      is_nfs;   /* осталось от старой версии, сейчас не используется */
-    struct sockaddr_storage addr;
+    int      sock_fd;       /* сокет, в который слать ответ */
+    struct sockaddr_storage addr;  /* адрес отправителя (для sendto по UDP) */
     socklen_t addr_len;
 } work_item_t;
 

@@ -17,7 +17,6 @@ struct server_config
     int allow_all;
     char allowed_hosts[32][64];
     int num_allowed_hosts;
-    int register_portmap;
 };
 
 /* читает конфиг через libconfig: 0 - успех, -1 - ошибка */

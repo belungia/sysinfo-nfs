@@ -119,56 +119,32 @@ static void set_nonblock(int fd)
 }
 
 /* состояние одного TCP-соединения */
-#define MAX_TCP_CLIENTS 4096
 typedef struct
 {
     int fd;
-    int is_nfs;
     uint8_t buf[65536 + 4]; /* 4 байта record mark + данные */
     uint32_t have;          /* сколько байт уже приняли */
     struct sockaddr_storage peer;
     socklen_t peer_len;
 } tcp_client_t;
 
-static tcp_client_t *g_tcp_clients[MAX_TCP_CLIENTS];
-static pthread_mutex_t g_tcp_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static tcp_client_t *tcp_client_new(int fd, int is_nfs,
-                                    struct sockaddr_storage *peer,
+/* Объект соединения живёт в куче, а указатель на него epoll хранит в data.ptr.
+ * Отдельный массив-реестр не нужен — число одновременных TCP-соединений
+ * ограничено только памятью и лимитом дескрипторов ОС. */
+static tcp_client_t *tcp_client_new(int fd, struct sockaddr_storage *peer,
                                     socklen_t peer_len)
 {
     tcp_client_t *c = calloc(1, sizeof(*c));
     if (!c)
         return NULL;
     c->fd = fd;
-    c->is_nfs = is_nfs;
     c->peer = *peer;
     c->peer_len = peer_len;
-    pthread_mutex_lock(&g_tcp_lock);
-    for (int i = 0; i < MAX_TCP_CLIENTS; i++)
-    {
-        if (!g_tcp_clients[i])
-        {
-            g_tcp_clients[i] = c;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_tcp_lock);
     return c;
 }
 
 static void tcp_client_remove(tcp_client_t *c)
 {
-    pthread_mutex_lock(&g_tcp_lock);
-    for (int i = 0; i < MAX_TCP_CLIENTS; i++)
-    {
-        if (g_tcp_clients[i] == c)
-        {
-            g_tcp_clients[i] = NULL;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_tcp_lock);
     close(c->fd);
     free(c);
 }
@@ -326,7 +302,7 @@ static void run_epoll_loop(int epfd, const listen_set_t *ls, int use_pool)
                     continue;
                 }
                 set_nonblock(cfd);
-                tcp_client_t *c = tcp_client_new(cfd, 0, &peer, peer_len);
+                tcp_client_t *c = tcp_client_new(cfd, &peer, peer_len);
                 if (!c)
                 {
                     close(cfd);
