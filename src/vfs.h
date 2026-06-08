@@ -175,5 +175,5 @@ extern int         g_fs_mutex_init;
 extern pthread_mutex_t g_fs_table_lock;
 
 uint32_t    fs_table_alloc(const char *relpath);
-const char *fs_table_path (uint32_t fileid);
+int         fs_table_path (uint32_t fileid, char *out, size_t cap);
 void        fs_table_rename(const char *old_rel, const char *new_rel);
