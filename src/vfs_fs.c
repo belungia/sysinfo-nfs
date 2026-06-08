@@ -26,12 +26,16 @@ static void build_path(char *out, size_t cap, const char *relpath) {
              relpath[0] == '/' ? relpath + 1 : relpath);
 }
 
-/* относительный путь по дескриптору /fs:
+/* относительный путь по дескриптору /fs в буфер вызывающего (1 — ок, 0 — нет):
  * VFS_FS_DIR с fileid==2 - это "/" (корень /fs),
- * VFS_FS_NODE - ищем fileid в g_fs_table */
-static const char *fh_relpath(const vfs_fh_t *fh) {
-    if (fh->type == VFS_FS_DIR && fh->fileid == FS_DIR_INODE) return "/";
-    return fs_table_path(fh->fileid);
+ * VFS_FS_NODE - ищем fileid в g_fs_table (потокобезопасно, с копией) */
+static int fh_relpath(const vfs_fh_t *fh, char *out, size_t cap) {
+    if (fh->type == VFS_FS_DIR && fh->fileid == FS_DIR_INODE) {
+        strncpy(out, "/", cap - 1);
+        out[cap - 1] = '\0';
+        return 1;
+    }
+    return fs_table_path(fh->fileid, out, cap);
 }
 
 /* перевести errno в код ошибки VFS */
@@ -104,8 +108,8 @@ int vfs_fs_getattr(const vfs_fh_t *fh, vfs_attrs_t *a) {
         return VFS_OK;
     }
 
-    const char *rel = fh_relpath(fh);
-    if (!rel) return VFS_ESTALE;
+    char rel[4096];
+    if (!fh_relpath(fh, rel, sizeof(rel))) return VFS_ESTALE;
 
     char path[4096];
     build_path(path, sizeof(path), rel);
@@ -119,8 +123,8 @@ int vfs_fs_getattr(const vfs_fh_t *fh, vfs_attrs_t *a) {
 /* lookup */
 int vfs_fs_lookup(const vfs_fh_t *dir, const char *name,
                   vfs_fh_t *out, vfs_attrs_t *a) {
-    const char *dir_rel = fh_relpath(dir);
-    if (!dir_rel) return VFS_ESTALE;
+    char dir_rel[4096];
+    if (!fh_relpath(dir, dir_rel, sizeof(dir_rel))) return VFS_ESTALE;
 
     /* собираем относительный путь до элемента */
     char new_rel[4096];
@@ -151,8 +155,8 @@ int vfs_fs_readdir(const vfs_fh_t *dir, uint32_t cookie,
     *num = 0;
     *eof = 1;
 
-    const char *rel = fh_relpath(dir);
-    if (!rel) return VFS_ESTALE;
+    char rel[4096];
+    if (!fh_relpath(dir, rel, sizeof(rel))) return VFS_ESTALE;
 
     char abs_path[4096];
     build_path(abs_path, sizeof(abs_path), rel);
@@ -160,52 +164,51 @@ int vfs_fs_readdir(const vfs_fh_t *dir, uint32_t cookie,
     int dfd = open(abs_path, O_RDONLY | O_DIRECTORY);
     if (dfd < 0) return errno_to_vfs(errno);
 
-    /* собираем все записи каталога */
-    char names[8192][256];
-    uint64_t inodes[8192];
-    int total = 0;
-
+    /* Стримим каталог через getdents64, не накапливая всё в памяти: cookie —
+     * это индекс записи, с которой надо продолжить; пропускаем уже отданные,
+     * набираем не больше max за один ответ. */
+    int idx = 0;            /* порядковый номер валидной записи */
     char gbuf[65536];
     ssize_t gn;
     while ((gn = syscall(SYS_getdents64, dfd, gbuf, sizeof(gbuf))) > 0) {
-        for (ssize_t off = 0; off < gn && total < 8192; ) {
-            struct lnx_dirent64 *de = (struct lnx_dirent64*)(gbuf + off);
+        for (ssize_t off = 0; off < gn; ) {
+            struct lnx_dirent64 *de = (struct lnx_dirent64 *)(gbuf + off);
             off += de->d_reclen;
-            if (de->d_name[0] == '.' &&
-                (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
-                continue;
-            strncpy(names[total], de->d_name, 255);
-            names[total][255] = '\0';
-            inodes[total] = de->d_ino;
-            total++;
+            const char *nm = de->d_name;
+            if (nm[0] == '.' &&
+                (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0')))
+                continue;                 /* пропускаем "." и ".." */
+            if (idx++ < (int)cookie) continue;   /* уже отдано ранее */
+            if (*num >= max) {            /* в каталоге есть ещё записи */
+                *eof = 0;
+                close(dfd);
+                return VFS_OK;
+            }
+            /* путь до элемента нужен, чтобы выдать стабильный fileid */
+            char child_rel[4096];
+            if (strcmp(rel, "/") == 0)
+                snprintf(child_rel, sizeof(child_rel), "/%s", nm);
+            else
+                snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, nm);
+            uint32_t fid = fs_table_alloc(child_rel);
+            if (!fid) fid = (uint32_t)(de->d_ino & 0xffffffffu);
+
+            strncpy(ents[*num].name, nm, VFS_NAMELEN - 1);
+            ents[*num].name[VFS_NAMELEN - 1] = '\0';
+            ents[*num].fileid = fid;
+            (*num)++;
         }
     }
     close(dfd);
-
-    for (int i = (int)cookie; i < total && *num < max; i++) {
-        /* путь до элемента нужен, чтобы выдать стабильный fileid */
-        char child_rel[4096];
-        if (strcmp(rel, "/") == 0)
-            snprintf(child_rel, sizeof(child_rel), "/%s", names[i]);
-        else
-            snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, names[i]);
-        uint32_t fid = fs_table_alloc(child_rel);
-        if (!fid) fid = (uint32_t)(inodes[i] & 0xffffffffu);
-
-        strncpy(ents[*num].name, names[i], VFS_NAMELEN - 1);
-        ents[*num].name[VFS_NAMELEN - 1] = '\0';
-        ents[*num].fileid = fid;
-        (*num)++;
-    }
-    *eof = ((int)cookie + *num >= total);
+    *eof = 1;   /* дочитали каталог до конца */
     return VFS_OK;
 }
 
 /* read */
 int vfs_fs_read(const vfs_fh_t *fh, uint64_t offset, uint32_t count,
                 uint8_t *buf, uint32_t *rd) {
-    const char *rel = fh_relpath(fh);
-    if (!rel) return VFS_ESTALE;
+    char rel[4096];
+    if (!fh_relpath(fh, rel, sizeof(rel))) return VFS_ESTALE;
 
     char path[4096];
     build_path(path, sizeof(path), rel);
@@ -226,8 +229,8 @@ int vfs_fs_read(const vfs_fh_t *fh, uint64_t offset, uint32_t count,
 
 /* readlink */
 int vfs_fs_readlink(const vfs_fh_t *fh, char *buf, uint32_t cap) {
-    const char *rel = fh_relpath(fh);
-    if (!rel) return VFS_ESTALE;
+    char rel[4096];
+    if (!fh_relpath(fh, rel, sizeof(rel))) return VFS_ESTALE;
 
     char path[4096];
     build_path(path, sizeof(path), rel);
@@ -241,8 +244,8 @@ int vfs_fs_readlink(const vfs_fh_t *fh, char *buf, uint32_t cap) {
 /* write */
 int vfs_fs_write(const vfs_fh_t *fh, uint64_t offset,
                  const uint8_t *buf, uint32_t count, uint32_t *wr) {
-    const char *rel = fh_relpath(fh);
-    if (!rel) return VFS_ESTALE;
+    char rel[4096];
+    if (!fh_relpath(fh, rel, sizeof(rel))) return VFS_ESTALE;
 
     char path[4096];
     build_path(path, sizeof(path), rel);
@@ -260,8 +263,8 @@ int vfs_fs_write(const vfs_fh_t *fh, uint64_t offset,
 /* create */
 int vfs_fs_create(const vfs_fh_t *dir, const char *name, uint32_t mode,
                   vfs_fh_t *out, vfs_attrs_t *a) {
-    const char *dir_rel = fh_relpath(dir);
-    if (!dir_rel) return VFS_ESTALE;
+    char dir_rel[4096];
+    if (!fh_relpath(dir, dir_rel, sizeof(dir_rel))) return VFS_ESTALE;
 
     char new_rel[4096];
     if (strcmp(dir_rel, "/") == 0)
@@ -286,8 +289,8 @@ int vfs_fs_create(const vfs_fh_t *dir, const char *name, uint32_t mode,
 
 /* remove */
 int vfs_fs_remove(const vfs_fh_t *dir, const char *name) {
-    const char *dir_rel = fh_relpath(dir);
-    if (!dir_rel) return VFS_ESTALE;
+    char dir_rel[4096];
+    if (!fh_relpath(dir, dir_rel, sizeof(dir_rel))) return VFS_ESTALE;
 
     char new_rel[4096];
     if (strcmp(dir_rel, "/") == 0)
@@ -305,8 +308,8 @@ int vfs_fs_remove(const vfs_fh_t *dir, const char *name) {
 /* mkdir */
 int vfs_fs_mkdir(const vfs_fh_t *dir, const char *name, uint32_t mode,
                  vfs_fh_t *out, vfs_attrs_t *a) {
-    const char *dir_rel = fh_relpath(dir);
-    if (!dir_rel) return VFS_ESTALE;
+    char dir_rel[4096];
+    if (!fh_relpath(dir, dir_rel, sizeof(dir_rel))) return VFS_ESTALE;
 
     char new_rel[4096];
     if (strcmp(dir_rel, "/") == 0)
@@ -329,8 +332,8 @@ int vfs_fs_mkdir(const vfs_fh_t *dir, const char *name, uint32_t mode,
 
 /* rmdir */
 int vfs_fs_rmdir(const vfs_fh_t *dir, const char *name) {
-    const char *dir_rel = fh_relpath(dir);
-    if (!dir_rel) return VFS_ESTALE;
+    char dir_rel[4096];
+    if (!fh_relpath(dir, dir_rel, sizeof(dir_rel))) return VFS_ESTALE;
 
     char new_rel[4096];
     if (strcmp(dir_rel, "/") == 0)
@@ -348,9 +351,9 @@ int vfs_fs_rmdir(const vfs_fh_t *dir, const char *name) {
 /* rename */
 int vfs_fs_rename(const vfs_fh_t *from_dir, const char *from_name,
                   const vfs_fh_t *to_dir, const char *to_name) {
-    const char *from_rel = fh_relpath(from_dir);
-    const char *to_rel   = fh_relpath(to_dir);
-    if (!from_rel || !to_rel) return VFS_ESTALE;
+    char from_rel[4096], to_rel[4096];
+    if (!fh_relpath(from_dir, from_rel, sizeof(from_rel)) ||
+        !fh_relpath(to_dir,   to_rel,   sizeof(to_rel))) return VFS_ESTALE;
 
     char src_rel[4096], dst_rel[4096];
     if (strcmp(from_rel, "/") == 0)
@@ -375,8 +378,8 @@ int vfs_fs_rename(const vfs_fh_t *from_dir, const char *from_name,
 
 /* setattr */
 int vfs_fs_setattr(const vfs_fh_t *fh, const vfs_attrs_t *attrs, uint32_t mask) {
-    const char *rel = fh_relpath(fh);
-    if (!rel) return VFS_ESTALE;
+    char rel[4096];
+    if (!fh_relpath(fh, rel, sizeof(rel))) return VFS_ESTALE;
     char path[4096];
     build_path(path, sizeof(path), rel);
 

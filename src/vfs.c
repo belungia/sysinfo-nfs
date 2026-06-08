@@ -9,6 +9,14 @@ fs_node_t      g_fs_table[FS_TABLE_SIZE];
 uint32_t       g_fs_next_id = 10000;
 int            g_fs_mutex_init = 0;
 pthread_mutex_t g_fs_table_lock;
+static int     g_fs_victim = 0;   /* указатель вытеснения (round-robin) */
+
+static void slot_set(int i, const char *relpath) {
+    g_fs_table[i].valid  = 1;
+    g_fs_table[i].fileid = g_fs_next_id++;
+    strncpy(g_fs_table[i].path, relpath, sizeof(g_fs_table[i].path) - 1);
+    g_fs_table[i].path[sizeof(g_fs_table[i].path) - 1] = '\0';
+}
 
 uint32_t fs_table_alloc(const char *relpath) {
     pthread_mutex_lock(&g_fs_table_lock);
@@ -20,28 +28,40 @@ uint32_t fs_table_alloc(const char *relpath) {
             return id;
         }
     }
-    /* иначе берём первый свободный слот (простой линейный проход) */
+    /* свободный слот */
     for (int i = 0; i < FS_TABLE_SIZE; i++) {
         if (!g_fs_table[i].valid) {
-            g_fs_table[i].valid  = 1;
-            g_fs_table[i].fileid = g_fs_next_id++;
-            strncpy(g_fs_table[i].path, relpath, 4095);
-            g_fs_table[i].path[4095] = '\0';
+            slot_set(i, relpath);
             uint32_t id = g_fs_table[i].fileid;
             pthread_mutex_unlock(&g_fs_table_lock);
             return id;
         }
     }
+    /* таблица полна — вытесняем самую старую запись по кругу (round-robin),
+     * чтобы /fs не падал с ENOSPC при обходе большого дерева; старый handle
+     * вытесненной записи станет ESTALE, и клиент перезапросит путь заново */
+    int v = g_fs_victim;
+    g_fs_victim = (g_fs_victim + 1) % FS_TABLE_SIZE;
+    slot_set(v, relpath);
+    uint32_t id = g_fs_table[v].fileid;
     pthread_mutex_unlock(&g_fs_table_lock);
-    return 0; /* таблица переполнена */
+    return id;
 }
 
-const char *fs_table_path(uint32_t fileid) {
+/* Копирует путь по fileid в буфер вызывающего ПОД МЬЮТЕКСОМ (иначе другой
+ * поток мог бы переписать запись прямо во время чтения). 1 — нашли, 0 — нет. */
+int fs_table_path(uint32_t fileid, char *out, size_t cap) {
+    pthread_mutex_lock(&g_fs_table_lock);
     for (int i = 0; i < FS_TABLE_SIZE; i++) {
-        if (g_fs_table[i].valid && g_fs_table[i].fileid == fileid)
-            return g_fs_table[i].path;
+        if (g_fs_table[i].valid && g_fs_table[i].fileid == fileid) {
+            strncpy(out, g_fs_table[i].path, cap - 1);
+            out[cap - 1] = '\0';
+            pthread_mutex_unlock(&g_fs_table_lock);
+            return 1;
+        }
     }
-    return NULL;
+    pthread_mutex_unlock(&g_fs_table_lock);
+    return 0;
 }
 
 /* Переименование в таблице путей. File handle у нас кодирует путь, а клиент
